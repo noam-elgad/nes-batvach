@@ -26,6 +26,13 @@ def rank(r):
     return out
 def selected(r):
     return 'mixed' if r.get('bank_version')==2 else 'legacy'
+def mixed_categories(count,level):
+    # In shorter games rotate the omitted categories; in 3-question games
+    # always retain calculation, history and lateral thinking.
+    if count==2:return ((0,1),(2,3),(0,2),(1,3))[level%4]
+    if count==3:return (0,1,2)
+    if count==4:return (0,1,2,3)
+    return (0,1,2,3,4)
 def prepare(r,reset=False):
     mixed=selected(r)=='mixed'
     if reset:r['used']=[[] for _ in range(8)]
@@ -33,7 +40,7 @@ def prepare(r,reset=False):
     for i in range(8):
         if mixed:
             chosen=[]
-            for cat in range(4):
+            for cat in mixed_categories(r['count'],i):
                 available=[j for j in (2*cat,2*cat+1) if j not in r['used'][i]]
                 if not available:raise ValueError('אין די שאלות חדשות. אפשר לפתוח חדר חדש.')
                 chosen.append(random.choice(available))
@@ -48,14 +55,14 @@ def prepare(r,reset=False):
     for p in r['players']:p.update(score=0,exact=0,hits=0)
 def can_rematch(r):
     if selected(r)=='mixed':
-        return all(any(j not in r['used'][i] for j in (2*k,2*k+1)) for i in range(8) for k in range(4))
+        return all(any(j not in r['used'][i] for j in (2*k,2*k+1)) for i in range(8) for k in mixed_categories(r['count'],i))
     return all(len(BANK[i][1])-len(r['used'][i])>=r['count'] for i in range(8))
 def question(r):
     i,j=r['questions'][r['index']]
     return MIXED_BANK[i][j] if selected(r)=='mixed' else BANK[i][1][j]
 def category(r):
     i,j=r['questions'][r['index']]
-    return CATEGORIES[j//2] if selected(r)=='mixed' else BANK[i][0]
+    return CATEGORIES[min(j//2,3)] if selected(r)=='mixed' else BANK[i][0]
 def advance(r):
     if r['phase']=='reveal' and (r['index']+1)%r['count']==0:
         r.update(phase='finished' if r['index']+1==len(r['questions']) else 'round',advance_at=0)
@@ -122,8 +129,8 @@ class Handler(BaseHTTPRequestHandler):
             d=json.loads(self.rfile.read(n));act=urlparse(self.path).path.removeprefix('/api/');t=d.get('token','')
             with LOCK:
                 if act=='create':
-                    count=4;seconds=int(d.get('seconds',30))
-                    if seconds not in (20,30,45,60):raise ValueError('הגדרה לא תקינה')
+                    count=int(d.get('count',4));seconds=int(d.get('seconds',30))
+                    if count not in (2,3,4,5) or seconds not in (20,30,45,60):raise ValueError('הגדרה לא תקינה')
                     while True:
                         code=str(secrets.randbelow(900000)+100000)
                         try:load(code)
