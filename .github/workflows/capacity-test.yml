@@ -1,0 +1,72 @@
+name: One-time capacity test
+on:
+  push:
+    branches: [capacity-test]
+permissions:
+  contents: read
+jobs:
+  capacity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Run bounded synthetic room test
+        run: |
+          python3 -u - <<'PY'
+          import concurrent.futures as cf, urllib.request as u, urllib.parse as p, json, time, statistics, math
+          base='https://nes-batvach.onrender.com'
+          def req(path,body=None):
+           t=time.monotonic()
+           try:
+            data=None if body is None else json.dumps(body).encode()
+            with u.urlopen(u.Request(base+path,data=data,headers={'Content-Type':'application/json','User-Agent':'NesBatvach-capacity-check/1.0'}),timeout=8) as r:
+             return json.load(r),time.monotonic()-t,None
+           except Exception as e:return None,time.monotonic()-t,str(e)
+          def one(path,body=None):
+           d,t,e=req(path,body)
+           if e:raise RuntimeError(e)
+           return d
+          def wave(ex,fn,items):
+           return list(ex.map(fn,items))
+          def summary(rows):
+           times=sorted(t for d,t,e in rows); errs=[e for d,t,e in rows if e]
+           return {'n':len(rows),'success':len(rows)-len(errs),'p50_ms':round(statistics.median(times)*1000),'p95_ms':round(times[math.ceil(.95*len(times))-1]*1000),'max_ms':round(max(times)*1000),'errors':dict((e,errs.count(e)) for e in set(errs))}
+          for i in range(3):
+           try:
+            print('HEALTH',one('/health'),flush=True);break
+           except Exception as e:
+            print('WARMUP',str(e),flush=True);time.sleep(5)
+          room=one('/api/create',{'title':'CAPACITY TEST (synthetic)','count':2,'seconds':60,'name':'Test host'})
+          code,host=room['code'],room['token'];players=[host]
+          def post(action,t,**kw):return req('/api/'+action,dict(code=code,token=t,**kw))
+          def state(t):return req('/api/state?'+p.urlencode(dict(code=code,token=t)))
+          with cf.ThreadPoolExecutor(max_workers=32) as ex:
+           for n in [10,30,50,100,200]:
+            # Bound concurrency, stagger join batches to avoid connection floods.
+            joins=[]
+            for offset in range(len(players),n,20):
+             rows=wave(ex,lambda i:post('join','',name='Synthetic '+str(i)),range(offset,min(n,offset+20)))
+             joins.extend(rows);players.extend(d['token'] for d,t,e in rows if d and 'token' in d)
+             time.sleep(.25)
+            if joins:print('JOIN',n,json.dumps(summary(joins)),flush=True)
+            if len(players)<n:
+             print('STOP incomplete join',len(players),flush=True);break
+            start=post('next',host)
+            if start[2]: print('STOP next',start[2],flush=True);break
+            s=start[0];idx=s['index'];poll=[];t0=time.monotonic()
+            for j in range(3):
+             t=time.monotonic();poll.extend(wave(ex,state,players));time.sleep(max(0,1.3-(time.monotonic()-t)))
+            elapsed=time.monotonic()-t0
+            print('POLL',n,json.dumps(summary(poll)), 'wall_s',round(elapsed,2),flush=True)
+            if sum(e is not None for d,t,e in poll)>len(poll)*.05:
+             print('STOP elevated poll errors',flush=True);break
+            answers=wave(ex,lambda t:post('answer',t,index=idx,lo=0,hi=1000000),players)
+            print('ANSWER',n,json.dumps(summary(answers)),flush=True)
+            result=post('reveal',host)
+            if result[2]:print('STOP reveal',result[2],flush=True);break
+            print('REVEAL',n,'rows',len(result[0].get('result',[])),'scoreboard',len(result[0].get('board',[])),flush=True)
+            if any(e for d,t,e in answers):print('STOP answer errors',flush=True);break
+            if (idx+1)%2==0:
+             if post('next',host)[2]:break
+            time.sleep(1)
+          
+          PY
