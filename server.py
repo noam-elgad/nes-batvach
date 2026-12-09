@@ -85,25 +85,30 @@ class Handler(BaseHTTPRequestHandler):
                         code=str(secrets.randbelow(900000)+100000)
                         try:load(code)
                         except ValueError:break
-                    t=token();r=dict(code=code,title=str(d.get('title','חנוכה משפחתי')).strip()[:60] or 'חנוכה משפחתי',host=t,count=count,seconds=seconds,players=[]);prepare(r,True);save(r);self.reply(dict(code=code,token=t));return
+                    t=token();r=dict(code=code,title=str(d.get('title','חנוכה משפחתי')).strip()[:60] or 'חנוכה משפחתי',host=t,count=count,seconds=seconds,players=[])
+                    name=str(d.get('name','')).strip()[:30]
+                    if name:r['players'].append(dict(id=secrets.token_hex(8),name=name,token=t,score=0,hits=0,exact=0))
+                    prepare(r,True);save(r);self.reply(dict(code=code,token=t));return
                 r=load(str(d.get('code','')));p=player(r,t);host=t==r['host']
                 if r['phase']=='question' and time.time()>=r['deadline']:reveal(r);save(r)
                 if act=='join':
                     name=str(d.get('name','')).strip()[:30]
                     if not name:raise ValueError('יש להזין שם')
                     if p:self.reply(dict(code=r['code'],token=t));return
-                    if len(r['players'])>=100:raise ValueError('החדר מלא')
                     if any(x['name'].casefold()==name.casefold() for x in r['players']):raise ValueError('השם כבר תפוס, בחרו כינוי אחר')
-                    t=token();r['players'].append(dict(id=secrets.token_hex(8),name=name,token=t,score=0,hits=0,exact=0));save(r);self.reply(dict(code=r['code'],token=t));return
+                    if not host:t=token()
+                    r['players'].append(dict(id=secrets.token_hex(8),name=name,token=t,score=0,hits=0,exact=0));save(r);self.reply(dict(code=r['code'],token=t));return
                 if act=='answer':
                     if not p or r['phase']!='question' or d.get('index')!=r['index']:raise ValueError('השאלה סגורה')
                     if p['id'] in r['answers']:raise ValueError('כבר נשלחה תשובה')
                     lo,hi=float(d['lo']),float(d['hi'])
                     if not (math.isfinite(lo) and math.isfinite(hi) and 0<=lo<=hi<=1e12):raise ValueError('הטווח אינו תקין')
                     r['answers'][p['id']]=[lo,hi]
+                    if host and len(r['players'])==1:reveal(r)
                 elif host:
                     if act=='next':
-                        if r['phase']=='lobby' and len(r['players'])<1:raise ValueError('יש להמתין למשתתפים')
+                        if r['phase']=='lobby' and not r['players']:
+                            r['players'].append(dict(id=secrets.token_hex(8),name='מנהל המשחק',token=t,score=0,hits=0,exact=0))
                         if r['phase']=='reveal' and (r['index']+1)%r['count']==0:r['phase']='finished' if r['index']+1==len(r['questions']) else 'round'
                         elif r['phase'] in ('lobby','reveal','round'):
                             if r['phase'] in ('lobby','round'):r['baseline']={x['id']:x['rank'] for x in rank(r)}
