@@ -2,7 +2,7 @@ import os, json, time, secrets, random, threading, socket, math, sqlite3
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 from pathlib import Path
-from questions import BANK
+from questions import BANK, MIXED_BANK, CATEGORIES
 ROOT=Path(__file__).parent
 DB=Path(os.environ.get('GAME_DB',str(ROOT/'games.sqlite3')))
 LOCK=threading.RLock()
@@ -24,18 +24,61 @@ def rank(r):
         if key!=prev: place=i+1;prev=key
         out.append(dict(id=p['id'],name=p['name'],score=p['score'],rank=place,change=r['baseline'].get(p['id'],place)-place))
     return out
+def selected(r):
+    return 'mixed' if r.get('bank_version')==2 else 'legacy'
 def prepare(r,reset=False):
-    if reset:r['used']=[[] for _ in BANK]
+    mixed=selected(r)=='mixed'
+    if reset:r['used']=[[] for _ in range(8)]
     r['questions']=[]
-    for i,(cat,bank) in enumerate(BANK):
-        available=[j for j in range(len(bank)) if j not in r['used'][i]]
-        if len(available)<r['count']: raise ValueError('אין די שאלות חדשות. אפשר לפתוח חדר חדש.')
-        chosen=random.sample(available,r['count']);r['used'][i]+=chosen
+    for i in range(8):
+        if mixed:
+            chosen=[]
+            for cat in range(4):
+                available=[j for j in (2*cat,2*cat+1) if j not in r['used'][i]]
+                if not available:raise ValueError('אין די שאלות חדשות. אפשר לפתוח חדר חדש.')
+                chosen.append(random.choice(available))
+            random.shuffle(chosen)
+        else:
+            available=[j for j in range(len(BANK[i][1])) if j not in r['used'][i]]
+            if len(available)<r['count']:raise ValueError('אין די שאלות חדשות. אפשר לפתוח חדר חדש.')
+            chosen=random.sample(available,r['count'])
+        r['used'][i]+=chosen
         for j in chosen:r['questions'].append([i,j])
-    r.update(index=-1,phase='lobby',answers={},result=[],deadline=0,baseline={})
+    r.update(index=-1,phase='lobby',answers={},result=[],deadline=0,baseline={},all_answered_at=0,advance_at=0)
     for p in r['players']:p.update(score=0,exact=0,hits=0)
+def can_rematch(r):
+    if selected(r)=='mixed':
+        return all(any(j not in r['used'][i] for j in (2*k,2*k+1)) for i in range(8) for k in range(4))
+    return all(len(BANK[i][1])-len(r['used'][i])>=r['count'] for i in range(8))
 def question(r):
-    i,j=r['questions'][r['index']];return BANK[i][1][j]
+    i,j=r['questions'][r['index']]
+    return MIXED_BANK[i][j] if selected(r)=='mixed' else BANK[i][1][j]
+def category(r):
+    i,j=r['questions'][r['index']]
+    return CATEGORIES[j//2] if selected(r)=='mixed' else BANK[i][0]
+def advance(r):
+    if r['phase']=='reveal' and (r['index']+1)%r['count']==0:
+        r.update(phase='finished' if r['index']+1==len(r['questions']) else 'round',advance_at=0)
+    elif r['phase'] in ('lobby','reveal','round'):
+        if r['phase'] in ('lobby','round'):r['baseline']={x['id']:x['rank'] for x in rank(r)}
+        r['index']+=1
+        r.update(phase='question',answers={},result=[],deadline=time.time()+r['seconds'],all_answered_at=0,advance_at=0)
+    else:raise ValueError('לא ניתן להתקדם עכשיו')
+def sync(r):
+    now=time.time()
+    if r['phase']=='question':
+        all_done=bool(r['players']) and len(r['answers'])==len(r['players'])
+        if all_done and not r.get('all_answered_at'):
+            r['all_answered_at']=now+5
+            save(r)
+        if not all_done and r.get('all_answered_at'):
+            r['all_answered_at']=0
+            save(r)
+        # allow correction until the earlier of the normal deadline or five-second grace
+        if now>=r['deadline'] or (all_done and now>=r.get('all_answered_at',float('inf'))):
+            reveal(r);save(r)
+    elif r['phase']=='reveal' and r.get('advance_at',0) and now>=r['advance_at']:
+        advance(r);save(r)
 def reveal(r):
     if r['phase']!='question':return
     q,a,u,e=question(r); rows=[]
@@ -48,13 +91,13 @@ def reveal(r):
                 width=hi-lo;points=5 if width==0 else max(1,3-widths.index(width));p['hits']+=1;p['exact']+=int(width==0)
             rows.append(dict(id=p['id'],name=p['name'],lo=lo,hi=hi,hit=hit,points=points))
         p['score']+=points
-    r['result']=sorted(rows,key=lambda x:(-x['points'],x['hi']-x['lo'],x['name']));r['phase']='reveal';r['deadline']=0
+    r['result']=sorted(rows,key=lambda x:(-x['points'],x['hi']-x['lo'],x['name']));r['phase']='reveal';r['deadline']=0;r['all_answered_at']=0;r['advance_at']=time.time()+12 if r.get('auto',False) else 0
 def state(r,t):
-    if r['phase']=='question' and time.time()>=r['deadline']: reveal(r);save(r)
+    sync(r)
     p=player(r,t); host=t==r['host']; idx=r['index'];phase=r['phase']
-    s=dict(code=r['code'],title=r['title'],phase=phase,index=idx,total=len(r['questions']),count=r['count'],seconds=r['seconds'],round=idx//r['count']+1 if idx>=0 else 0,players=len(r['players']),submitted=len(r['answers']),remaining=max(0,math.ceil(r['deadline']-time.time())),host=host,me=p['id'] if p else None,board=rank(r),rematch=all(len(BANK[i][1])-len(r['used'][i])>=r['count'] for i in range(8)))
+    s=dict(code=r['code'],title=r['title'],phase=phase,index=idx,total=len(r['questions']),count=r['count'],seconds=r['seconds'],round=idx//r['count']+1 if idx>=0 else 0,players=len(r['players']),submitted=len(r['answers']),remaining=max(0,math.ceil(r['deadline']-time.time())),host=host,me=p['id'] if p else None,board=rank(r),rematch=can_rematch(r),auto=r.get('auto',False),grace=max(0,math.ceil(min(r.get('all_answered_at') or r['deadline'],r['deadline'])-time.time())) if phase=='question' and r.get('all_answered_at') else 0,advanceIn=max(0,math.ceil(r.get('advance_at',0)-time.time())) if phase=='reveal' else 0)
     if idx>=0:
-        q,a,u,e=question(r);s.update(question=q,unit=u,category=BANK[r['questions'][idx][0]][0],myAnswer=r['answers'].get(p['id']) if p else None)
+        q,a,u,e=question(r);s.update(question=q,unit=u,category=category(r),myAnswer=r['answers'].get(p['id']) if p else None)
         if phase in ('reveal','round','finished'):s.update(answer=a,explanation=e,result=r['result'])
     return s
 class Handler(BaseHTTPRequestHandler):
@@ -79,18 +122,18 @@ class Handler(BaseHTTPRequestHandler):
             d=json.loads(self.rfile.read(n));act=urlparse(self.path).path.removeprefix('/api/');t=d.get('token','')
             with LOCK:
                 if act=='create':
-                    count=int(d.get('count',5));seconds=int(d.get('seconds',30))
-                    if count not in (2,3,5) or seconds not in (20,30,45,60):raise ValueError('הגדרה לא תקינה')
+                    count=4;seconds=int(d.get('seconds',30))
+                    if seconds not in (20,30,45,60):raise ValueError('הגדרה לא תקינה')
                     while True:
                         code=str(secrets.randbelow(900000)+100000)
                         try:load(code)
                         except ValueError:break
-                    t=token();r=dict(code=code,title=str(d.get('title','חנוכה משפחתי')).strip()[:60] or 'חנוכה משפחתי',host=t,count=count,seconds=seconds,players=[])
+                    t=token();r=dict(code=code,title=str(d.get('title','חנוכה משפחתי')).strip()[:60] or 'חנוכה משפחתי',host=t,count=count,seconds=seconds,players=[],bank_version=2,auto=bool(d.get('auto',True)))
                     name=str(d.get('name','')).strip()[:30]
                     if name:r['players'].append(dict(id=secrets.token_hex(8),name=name,token=t,score=0,hits=0,exact=0))
                     prepare(r,True);save(r);self.reply(dict(code=code,token=t));return
                 r=load(str(d.get('code','')));p=player(r,t);host=t==r['host']
-                if r['phase']=='question' and time.time()>=r['deadline']:reveal(r);save(r)
+                sync(r)
                 if act=='join':
                     name=str(d.get('name','')).strip()[:30]
                     if not name:raise ValueError('יש להזין שם')
@@ -100,24 +143,27 @@ class Handler(BaseHTTPRequestHandler):
                     r['players'].append(dict(id=secrets.token_hex(8),name=name,token=t,score=0,hits=0,exact=0));save(r);self.reply(dict(code=r['code'],token=t));return
                 if act=='answer':
                     if not p or r['phase']!='question' or d.get('index')!=r['index']:raise ValueError('השאלה סגורה')
-                    if p['id'] in r['answers']:raise ValueError('כבר נשלחה תשובה')
+                    if p['id'] in r['answers'] and not d.get('edit',False):raise ValueError('כבר נשלחה תשובה')
                     lo,hi=float(d['lo']),float(d['hi'])
                     if not (math.isfinite(lo) and math.isfinite(hi) and 0<=lo<=hi<=1e12):raise ValueError('הטווח אינו תקין')
                     r['answers'][p['id']]=[lo,hi]
-                    if host and len(r['players'])==1:reveal(r)
+                    # The same answer slot is replaced, never scored twice.
                 elif host:
                     if act=='next':
+                        if d.get('index',r['index'])!=r['index'] or d.get('phase',r['phase'])!=r['phase']:raise ValueError('המשחק כבר התקדם')
                         if r['phase']=='lobby' and not r['players']:
                             r['players'].append(dict(id=secrets.token_hex(8),name='מנהל המשחק',token=t,score=0,hits=0,exact=0))
-                        if r['phase']=='reveal' and (r['index']+1)%r['count']==0:r['phase']='finished' if r['index']+1==len(r['questions']) else 'round'
-                        elif r['phase'] in ('lobby','reveal','round'):
-                            if r['phase'] in ('lobby','round'):r['baseline']={x['id']:x['rank'] for x in rank(r)}
-                            r['index']+=1;r.update(phase='question',answers={},result=[],deadline=time.time()+r['seconds'])
-                        else:raise ValueError('לא ניתן להתקדם עכשיו')
-                    elif act=='reveal':reveal(r)
+                        advance(r)
+                    elif act=='reveal':
+                        if d.get('index',r['index'])!=r['index']:raise ValueError('המשחק כבר התקדם')
+                        reveal(r)
+                    elif act=='toggleauto':
+                        r['auto']=not r.get('auto',False)
+                        if r['phase']=='reveal':r['advance_at']=time.time()+12 if r['auto'] else 0
                     elif act=='extend':
                         if r['phase']!='question':raise ValueError('אין שאלה פתוחה')
                         r['deadline']+=15
+                        if r.get('all_answered_at'):r['all_answered_at']=min(r['deadline'],time.time()+15)
                     elif act=='rematch':
                         if r['phase']!='finished':raise ValueError('המשחק עדיין פעיל')
                         prepare(r)
