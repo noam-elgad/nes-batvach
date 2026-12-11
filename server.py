@@ -35,9 +35,9 @@ def mixed_categories(count,level):
     return (0,1,2,3,4)
 def prepare(r,reset=False):
     mixed=selected(r)=='mixed'
-    if reset:r['used']=[[] for _ in range(8)]
+    if reset:r['used']=[[] for _ in range(7)]
     r['questions']=[]
-    for i in range(8):
+    for i in range(7):
         if mixed:
             chosen=[]
             for cat in mixed_categories(r['count'],i):
@@ -52,11 +52,11 @@ def prepare(r,reset=False):
         r['used'][i]+=chosen
         for j in chosen:r['questions'].append([i,j])
     r.update(index=-1,phase='lobby',answers={},result=[],deadline=0,baseline={},all_answered_at=0,advance_at=0)
-    for p in r['players']:p.update(score=0,exact=0,hits=0)
+    for p in r['players']:p.update(score=0,exact=0,hits=0,category_scores={})
 def can_rematch(r):
     if selected(r)=='mixed':
-        return all(any(j not in r['used'][i] for j in (2*k,2*k+1)) for i in range(8) for k in mixed_categories(r['count'],i))
-    return all(len(BANK[i][1])-len(r['used'][i])>=r['count'] for i in range(8))
+        return all(any(j not in r['used'][i] for j in (2*k,2*k+1)) for i in range(7) for k in mixed_categories(r['count'],i))
+    return all(len(BANK[i][1])-len(r['used'][i])>=r['count'] for i in range(7))
 def question(r):
     i,j=r['questions'][r['index']]
     return MIXED_BANK[i][j] if selected(r)=='mixed' else BANK[i][1][j]
@@ -98,11 +98,21 @@ def reveal(r):
                 width=hi-lo;points=5 if width==0 else max(1,3-widths.index(width));p['hits']+=1;p['exact']+=int(width==0)
             rows.append(dict(id=p['id'],name=p['name'],lo=lo,hi=hi,hit=hit,points=points))
         p['score']+=points
+        cat=category(r); scores=p.setdefault('category_scores',{});scores[cat]=scores.get(cat,0)+points
     r['result']=sorted(rows,key=lambda x:(-x['points'],x['hi']-x['lo'],x['name']));r['phase']='reveal';r['deadline']=0;r['all_answered_at']=0;r['advance_at']=time.time()+12 if r.get('auto',False) else 0
+def hall(r):
+    awards=[]
+    for cat in CATEGORIES:
+        best=max((p.get('category_scores',{}).get(cat,0) for p in r['players']),default=0)
+        if best:awards.append(dict(category=cat,names=[p['name'] for p in r['players'] if p.get('category_scores',{}).get(cat,0)==best],score=best))
+    best=max((p['exact'] for p in r['players']),default=0)
+    if best:awards.append(dict(category='צלף הזהב',names=[p['name'] for p in r['players'] if p['exact']==best],score=best))
+    return awards
 def state(r,t):
     sync(r)
     p=player(r,t); host=t==r['host']; idx=r['index'];phase=r['phase']
     s=dict(code=r['code'],title=r['title'],phase=phase,index=idx,total=len(r['questions']),count=r['count'],seconds=r['seconds'],round=idx//r['count']+1 if idx>=0 else 0,players=len(r['players']),submitted=len(r['answers']),remaining=max(0,math.ceil(r['deadline']-time.time())),host=host,me=p['id'] if p else None,board=rank(r),rematch=can_rematch(r),auto=r.get('auto',False),grace=max(0,math.ceil(min(r.get('all_answered_at') or r['deadline'],r['deadline'])-time.time())) if phase=='question' and r.get('all_answered_at') else 0,advanceIn=max(0,math.ceil(r.get('advance_at',0)-time.time())) if phase=='reveal' else 0)
+    if phase=='finished':s['hall']=hall(r)
     if idx>=0:
         q,a,u,e=question(r);s.update(question=q,unit=u,category=category(r),myAnswer=r['answers'].get(p['id']) if p else None)
         if phase in ('reveal','round','finished'):s.update(answer=a,explanation=e,result=r['result'])
@@ -135,7 +145,7 @@ class Handler(BaseHTTPRequestHandler):
                         code=str(secrets.randbelow(900000)+100000)
                         try:load(code)
                         except ValueError:break
-                    t=token();r=dict(code=code,title=str(d.get('title','חנוכה משפחתי')).strip()[:60] or 'חנוכה משפחתי',host=t,count=count,seconds=seconds,players=[],bank_version=2,auto=bool(d.get('auto',True)))
+                    t=token();r=dict(code=code,title=str(d.get('title','ט״ו בשבט משפחתי')).strip()[:60] or 'חנוכה משפחתי',host=t,count=count,seconds=seconds,players=[],bank_version=2,auto=bool(d.get('auto',True)))
                     name=str(d.get('name','')).strip()[:30]
                     if name:r['players'].append(dict(id=secrets.token_hex(8),name=name,token=t,score=0,hits=0,exact=0))
                     prepare(r,True);save(r);self.reply(dict(code=code,token=t));return
