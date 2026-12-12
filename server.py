@@ -199,7 +199,76 @@ class Handler(BaseHTTPRequestHandler):
                 else:raise ValueError('רק מנהל המשחק יכול לבצע פעולה זו')
                 save(r);self.reply(state(r,t))
         except (ValueError,KeyError,TypeError,OverflowError) as e:self.reply({'error':str(e) or 'בקשה לא תקינה'},400)
+def startup_selftest():
+    # Isolated HTTP regression tests; never touches the live game database.
+    global DB
+    import tempfile, urllib.request, urllib.error
+    original=DB
+    with tempfile.TemporaryDirectory() as tmp:
+        DB=Path(tmp)/'test.sqlite3'
+        with sqlite3.connect(DB) as c:c.execute('CREATE TABLE rooms(code TEXT PRIMARY KEY, data TEXT)')
+        srv=ThreadingHTTPServer(('127.0.0.1',0),Handler)
+        thread=threading.Thread(target=srv.serve_forever,daemon=True);thread.start()
+        base='http://127.0.0.1:'+str(srv.server_port)
+        def post(act,data,expected=200):
+            req=urllib.request.Request(base+'/api/'+act,data=json.dumps(data).encode(),headers={'Content-Type':'application/json'})
+            try:
+                with urllib.request.urlopen(req,timeout=5) as resp:
+                    status=resp.status;out=json.load(resp)
+            except urllib.error.HTTPError as exc:
+                status=exc.code;out=json.load(exc)
+            assert status==expected,(act,status,expected,out)
+            return out
+        try:
+            h=post('create',dict(name='Host QA',title='QA',count=2,seconds=30,auto=False))
+            code=h['code'];host=h['token']
+            j=post('join',dict(code=code,name='Player QA'))['token']
+            def action(act,t=host,expected=200,**kw):return post(act,dict(code=code,token=t,**kw),expected)
+            s=action('next',index=-1,phase='lobby')
+            game=s['game']
+            with LOCK:
+                room=load(code);a=question(room)[1];old=set(map(tuple,room['questions']))
+            action('draft',t=j,index=0,game=game,lo=a,hi=a,rev=2)
+            action('draft',t=j,index=0,game=game,lo=0,hi=0,rev=1)
+            with LOCK:
+                room=load(code);p=player(room,j);pid=p['id']
+                assert room['drafts'][pid]==[a,a] and not room['answers']
+                assert state(room,j)['myDraft']==[a,a] and state(room,host)['myDraft'] is None
+            action('answer',index=0,game=game,lo=a,hi=a,rev=3)
+            with LOCK:
+                room=load(code);assert room['phase']=='question' and len(room['answers'])==1
+                room['deadline']=time.time()-1;save(room)
+                s=state(room,host)
+                assert s['phase']=='reveal' and len(s['result'])==2
+                assert all(x['points']==5 for x in s['result'])
+            action('draft',t=j,expected=400,index=0,game=game,lo=a,hi=a,rev=4)
+            s=action('next',index=0,phase='reveal')
+            with LOCK:
+                room=load(code);a=question(room)[1]
+                assert not room['drafts'] and not room['answers']
+            action('answer',t=j,index=1,game=game,lo=a,hi=a,rev=1)
+            action('draft',t=j,index=1,game=game,lo=a+1,hi=a+1,rev=2)
+            s=action('reveal',index=1)
+            assert next(x for x in s['result'] if x['id']==pid)['points']==0
+            while s['phase']!='finished':
+                if s['phase']=='question':s=action('reveal',index=s['index'])
+                else:s=action('next',index=s['index'],phase=s['phase'])
+            assert 3 in s['availableCounts']
+            action('reconfigure',t=j,expected=400,count=3,seconds=45)
+            s=action('reconfigure',count=3,seconds=45,title='New QA',auto=True)
+            assert s['phase']=='lobby' and s['game']!=game and s['code']==code
+            assert s['count']==3 and s['seconds']==45 and s['players']==2 and s['auto']
+            assert all(x['score']==0 for x in s['board'])
+            with LOCK:
+                room=load(code);assert old.isdisjoint(set(map(tuple,room['questions'])))
+                assert player(room,j)['id']==pid
+            s=action('next',index=-1,phase='lobby')
+            action('draft',t=j,expected=400,index=0,game=game,lo=1,hi=1,rev=999)
+            print('SELFTEST OK: draft expiry scoring, revision ordering, locked edit, same-room reconfigure, new questions, stale game rejection',flush=True)
+        finally:
+            srv.shutdown();srv.server_close();thread.join(timeout=2);DB=original
 if __name__=='__main__':
+    startup_selftest()
     port=int(os.environ.get('PORT','8000'))
     print(f'Serving on {port}',flush=True)
     ThreadingHTTPServer(('0.0.0.0',port),Handler).serve_forever()
