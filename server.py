@@ -51,7 +51,7 @@ def prepare(r,reset=False):
             chosen=random.sample(available,r['count'])
         r['used'][i]+=chosen
         for j in chosen:r['questions'].append([i,j])
-    r.update(index=-1,phase='lobby',answers={},result=[],deadline=0,baseline={},all_answered_at=0,advance_at=0)
+    r.update(game=secrets.token_hex(8),index=-1,phase='lobby',answers={},drafts={},revisions={},result=[],deadline=0,baseline={},all_answered_at=0,advance_at=0)
     for p in r['players']:p.update(score=0,exact=0,hits=0)
 def can_rematch(r):
     if selected(r)=='mixed':
@@ -69,7 +69,7 @@ def advance(r):
     elif r['phase'] in ('lobby','reveal','round'):
         if r['phase'] in ('lobby','round'):r['baseline']={x['id']:x['rank'] for x in rank(r)}
         r['index']+=1
-        r.update(phase='question',answers={},result=[],deadline=time.time()+r['seconds'],all_answered_at=0,advance_at=0)
+        r.update(phase='question',answers={},drafts={},revisions={},result=[],deadline=time.time()+r['seconds'],all_answered_at=0,advance_at=0)
     else:raise ValueError('לא ניתן להתקדם עכשיו')
 def sync(r):
     now=time.time()
@@ -89,9 +89,10 @@ def sync(r):
 def reveal(r):
     if r['phase']!='question':return
     q,a,u,e=question(r); rows=[]
-    widths=sorted(set(x[1]-x[0] for x in r['answers'].values() if x[0]<=a<=x[1] and x[1]>x[0]))
+    effective=dict(r['answers']);effective.update(r.get('drafts',{}))
+    widths=sorted(set(x[1]-x[0] for x in effective.values() if x[0]<=a<=x[1] and x[1]>x[0]))
     for p in r['players']:
-        ans=r['answers'].get(p['id']);points=0;hit=False
+        ans=effective.get(p['id']);points=0;hit=False
         if ans:
             lo,hi=ans;hit=lo<=a<=hi
             if hit:
@@ -102,9 +103,11 @@ def reveal(r):
 def state(r,t):
     sync(r)
     p=player(r,t); host=t==r['host']; idx=r['index'];phase=r['phase']
-    s=dict(code=r['code'],title=r['title'],phase=phase,index=idx,total=len(r['questions']),count=r['count'],seconds=r['seconds'],round=idx//r['count']+1 if idx>=0 else 0,players=len(r['players']),submitted=len(r['answers']),remaining=max(0,math.ceil(r['deadline']-time.time())),host=host,me=p['id'] if p else None,board=rank(r),rematch=can_rematch(r),auto=r.get('auto',False),grace=max(0,math.ceil(min(r.get('all_answered_at') or r['deadline'],r['deadline'])-time.time())) if phase=='question' and r.get('all_answered_at') else 0,advanceIn=max(0,math.ceil(r.get('advance_at',0)-time.time())) if phase=='reveal' else 0)
+    s=dict(game=r.get('game','legacy'),code=r['code'],title=r['title'],phase=phase,index=idx,total=len(r['questions']),count=r['count'],seconds=r['seconds'],round=idx//r['count']+1 if idx>=0 else 0,players=len(r['players']),submitted=len(r['answers']),remaining=max(0,math.ceil(r['deadline']-time.time())),host=host,me=p['id'] if p else None,board=rank(r),rematch=can_rematch(r),auto=r.get('auto',False),grace=max(0,math.ceil(min(r.get('all_answered_at') or r['deadline'],r['deadline'])-time.time())) if phase=='question' and r.get('all_answered_at') else 0,advanceIn=max(0,math.ceil(r.get('advance_at',0)-time.time())) if phase=='reveal' else 0)
+    if phase=='finished' and host:
+        s['availableCounts']=[n for n in (2,3,4,5) if can_rematch(dict(r,count=n))]
     if idx>=0:
-        q,a,u,e=question(r);s.update(question=q,unit=u,category=category(r),myAnswer=r['answers'].get(p['id']) if p else None)
+        q,a,u,e=question(r);s.update(question=q,unit=u,category=category(r),myAnswer=r['answers'].get(p['id']) if p else None,myDraft=r.get('drafts',{}).get(p['id']) if p and phase=='question' else None,myRevision=r.get('revisions',{}).get(p['id'],0) if p else 0)
         if phase in ('reveal','round','finished'):s.update(answer=a,explanation=e,result=r['result'])
     return s
 class Handler(BaseHTTPRequestHandler):
@@ -148,13 +151,25 @@ class Handler(BaseHTTPRequestHandler):
                     if any(x['name'].casefold()==name.casefold() for x in r['players']):raise ValueError('השם כבר תפוס, בחרו כינוי אחר')
                     if not host:t=token()
                     r['players'].append(dict(id=secrets.token_hex(8),name=name,token=t,score=0,hits=0,exact=0));save(r);self.reply(dict(code=r['code'],token=t));return
-                if act=='answer':
-                    if not p or r['phase']!='question' or d.get('index')!=r['index']:raise ValueError('השאלה סגורה')
-                    if p['id'] in r['answers'] and not d.get('edit',False):raise ValueError('כבר נשלחה תשובה')
-                    lo,hi=float(d['lo']),float(d['hi'])
-                    if not (math.isfinite(lo) and math.isfinite(hi) and 0<=lo<=hi<=1e12):raise ValueError('הטווח אינו תקין')
-                    r['answers'][p['id']]=[lo,hi]
-                    # The same answer slot is replaced, never scored twice.
+                if act in ('draft','answer'):
+                    if not p or r['phase']!='question' or d.get('index')!=r['index'] or d.get('game',r.get('game','legacy'))!=r.get('game','legacy'):raise ValueError('השאלה סגורה')
+                    pid=p['id'];rev=int(d.get('rev',0));revisions=r.setdefault('revisions',{})
+                    drafts=r.setdefault('drafts',{})
+                    if rev and rev<=revisions.get(pid,0):
+                        self.reply({'saved':True} if act=='draft' else state(r,t));return
+                    if act=='draft' and d.get('clear',False):
+                        drafts.pop(pid,None)
+                    else:
+                        lo,hi=float(d['lo']),float(d['hi'])
+                        if not (math.isfinite(lo) and math.isfinite(hi) and 0<=lo<=hi<=1e12):raise ValueError('הטווח אינו תקין')
+                        if act=='draft':
+                            drafts[pid]=[lo,hi]
+                        else:
+                            if pid in r['answers'] and not d.get('edit',False):raise ValueError('כבר נשלחה תשובה')
+                            r['answers'][pid]=[lo,hi];drafts.pop(pid,None)
+                    if rev:revisions[pid]=rev
+                    if act=='draft':
+                        save(r);self.reply({'saved':True});return
                 elif host:
                     if act=='next':
                         if d.get('index',r['index'])!=r['index'] or d.get('phase',r['phase'])!=r['phase']:raise ValueError('המשחק כבר התקדם')
@@ -171,9 +186,15 @@ class Handler(BaseHTTPRequestHandler):
                         if r['phase']!='question':raise ValueError('אין שאלה פתוחה')
                         r['deadline']+=15
                         if r.get('all_answered_at'):r['all_answered_at']=min(r['deadline'],time.time()+15)
-                    elif act=='rematch':
+                    elif act in ('rematch','reconfigure'):
                         if r['phase']!='finished':raise ValueError('המשחק עדיין פעיל')
-                        prepare(r)
+                        if act=='reconfigure':
+                            count=int(d.get('count',r['count']));seconds=int(d.get('seconds',r['seconds']))
+                            if count not in (2,3,4,5) or seconds not in (20,30,45,60):raise ValueError('הגדרה לא תקינה')
+                            r.update(count=count,seconds=seconds,auto=bool(d.get('auto',r.get('auto',False))),title=str(d.get('title',r['title'])).strip()[:60] or r['title'])
+                        reset=not can_rematch(r)
+                        if reset and (act!='reconfigure' or not d.get('allowRepeat',False)):raise ValueError('אין מספיק שאלות חדשות. בחרו מספר שאלות אחר או אשרו שימוש חוזר בשאלות.')
+                        prepare(r,reset=reset)
                     else:raise ValueError('פעולה לא מוכרת')
                 else:raise ValueError('רק מנהל המשחק יכול לבצע פעולה זו')
                 save(r);self.reply(state(r,t))
