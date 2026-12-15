@@ -208,8 +208,8 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as e:self.reply({'error':str(e)},404)
             return
         if u.path=='/health':self.reply({'ok':True});return
-        if u.path not in ('/','/index.html'):self.send_error(404);return
-        b=(ROOT/'index.html').read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.end_headers();self.wfile.write(b)
+        if u.path not in ('/','/index.html','/play-v2'):self.send_error(404);return
+        b=(ROOT/'index.html').read_bytes();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Cache-Control','no-store, no-cache, must-revalidate, max-age=0');self.send_header('Pragma','no-cache');self.send_header('Expires','0');self.send_header('Content-Length',str(len(b)));self.end_headers();self.wfile.write(b)
     def do_POST(self):
         try:
             n=int(self.headers.get('Content-Length','0'))
@@ -305,6 +305,14 @@ def startup_selftest():
             assert status==expected,(act,status,expected,out)
             return out
         try:
+            for path in ('/','/play-v2'):
+                with urllib.request.urlopen(base+path,timeout=5) as response:
+                    html=response.read().decode('utf-8')
+                    assert 'no-store' in response.headers.get('Cache-Control','')
+                    assert '<option value="1" selected>1 · 7 שאלות</option>' in html
+                    assert 'value="4" selected' not in html
+                    assert 'v2.1' in html
+            print('SELFTEST OK: actual served HTML, default selection, new entry path, no-cache headers',flush=True)
             for count in range(1,6):
                 args=dict(name='Count QA',seconds=30,auto=False)
                 if count!=1:args['count']=count
