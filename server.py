@@ -33,6 +33,76 @@ def mixed_categories(count,level):
     if count==3:return (0,1,2)
     if count==4:return (0,1,2,3)
     return (0,1,2,3,4)
+# Final visual estimate: all dimensions come from the same exact numeric answer.
+EYE_THEME = 'hanukkah'
+def new_eye(r):
+    seen=r.setdefault('eye_used',[])
+    options=[['angle',n] for n in range(47,138) if n%5] + [['height',n] for n in range(37,88) if n%5]
+    fresh=[x for x in options if x not in seen]
+    if not fresh:seen.clear();fresh=options
+    # Alternate types between games, whenever possible.
+    prefer='height' if seen and seen[-1][0]=='angle' else 'angle'
+    v=random.choice([x for x in fresh if x[0]==prefer] or fresh)
+    seen.append(v)
+    return v
+def is_eye(r):
+    return bool(r.get('eye')) and r['index']==len(r['questions'])-1
+def eye_question(r):
+    kind,a=r['eye']
+    if kind=='angle':
+        q='כמה מעלות יש בזווית המסומנת בין שני ענפי העץ?' if EYE_THEME=='tree' else 'כמה מעלות יש בזווית המסומנת בין שני קני החנוכייה?'
+        return q,a,'מעלות',f'הזווית בין שני הקווים באיור היא {a} מעלות בדיוק.'
+    q='מהו גובה השתיל הקטן באחוזים מגובה השתיל הגדול? השוו בין קצות הגבעולים, המסומנים בקווים.' if EYE_THEME=='tree' else 'מהו גובה גוף הנר הקצר באחוזים מגובה גוף הנר הגבוה? ללא הלהבות.'
+    return q,a,'%',f'הגובה הקצר הוא {a}% מהגובה הגבוה, לפי מידות האיור.'
+def eye_svg(r):
+    kind,a=r['eye'];tree=EYE_THEME=='tree'
+    ink='#b8cd88' if tree else '#f6e7ca'
+    accent='#efbc73' if tree else '#ffd079'
+    # No numeric answer or accessible text containing the solution is sent in the question.
+    svg=['<svg viewBox="0 0 360 248" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="איור לשאלת הערכה חזותית">']
+    def line(x1,y1,x2,y2,col=ink,w=4):
+        svg.append(f'<path d="M{x1:.6f} {y1:.6f}L{x2:.6f} {y2:.6f}" stroke="{col}" stroke-width="{w}" stroke-linecap="round" fill="none"/>')
+    if kind=='angle':
+        x,y=180,181;rad=127;half=math.radians(a/2)
+        dx=rad*math.sin(half);dy=rad*math.cos(half)
+        lx,rx=x-dx,x+dx;ty=y-dy
+        line(x,y,x,225,ink,7)
+        line(x,y,lx,ty,ink,5);line(x,y,rx,ty,ink,5)
+        if tree:
+            for ex,sign in [(lx,-1),(rx,1)]:
+                svg.append(f'<path d="M{ex:.6f} {ty:.6f}q{sign*26} 3 {sign*24} -22q{-sign*25} -1 {-sign*24} 22Z" fill="none" stroke="{ink}" stroke-width="2"/>')
+                line(ex,ty,ex+sign*8,ty-8,ink,2)
+            line(155,226,205,226,ink,2)
+        else:
+            line(126,226,234,226,ink,5)
+            for ex in (lx,rx):
+                line(ex,ty,ex,ty-15,ink,5)
+                svg.append(f'<path d="M{ex:.6f} {ty-19:.6f}q-12 -5 0 -21q12 16 0 21Z" fill="{accent}"/>')
+        rr=39;ax=rr*math.sin(half);ay=rr*math.cos(half)
+        svg.append(f'<path d="M{x-ax:.6f} {y-ay:.6f} A{rr} {rr} 0 0 1 {x+ax:.6f} {y-ay:.6f}" fill="none" stroke="{accent}" stroke-width="5" stroke-linecap="round"/>')
+        svg.append(f'<circle cx="{x}" cy="{y}" r="4" fill="{accent}"/>')
+    else:
+        base=210;full=160
+        line(42,base,318,base,ink,2)
+        for x,h in [(112,full*a/100),(248,full)]:
+            top=base-h
+            if tree:
+                line(x,base,x,top,ink,5)
+                for side,off in [(-1,0.27),(1,0.48),(-1,0.68)]:
+                    yy=top+h*off
+                    svg.append(f'<path d="M{x} {yy:.6f}q{side*28} 4 {side*31} -19q{-side*24} -7 {-side*31} 19Z" fill="none" stroke="{ink}" stroke-width="2"/>')
+                line(x-11,top,x+11,top,accent,3)
+                svg.append(f'<path d="M{x-24} 218H{x+24}L{x+18} 240H{x-18}Z" fill="none" stroke="{ink}" stroke-width="2"/>')
+            else:
+                svg.append(f'<rect x="{x-14}" y="{top:.6f}" width="28" height="{h:.6f}" rx="3" fill="none" stroke="{ink}" stroke-width="3"/>')
+                line(x,top,x,top-9,ink,2)
+                svg.append(f'<path d="M{x} {top-12:.6f}q-13 -7 0 -24q13 17 0 24Z" fill="{accent}"/>')
+            # Unlabelled height brackets, identical baseline.
+            bx=x+37
+            line(bx,top,bx,base,accent,2)
+            line(bx-5,top,bx+5,top,accent,2);line(bx-5,base,bx+5,base,accent,2)
+    svg.append('</svg>')
+    return ''.join(svg)
 def prepare(r,reset=False):
     mixed=selected(r)=='mixed'
     if reset:r['used']=[[] for _ in range(8)]
@@ -51,6 +121,7 @@ def prepare(r,reset=False):
             chosen=random.sample(available,r['count'])
         r['used'][i]+=chosen
         for j in chosen:r['questions'].append([i,j])
+    r['eye']=new_eye(r)
     r.update(game=secrets.token_hex(8),index=-1,phase='lobby',answers={},drafts={},revisions={},result=[],deadline=0,baseline={},all_answered_at=0,advance_at=0)
     for p in r['players']:p.update(score=0,exact=0,hits=0)
 def can_rematch(r):
@@ -58,9 +129,11 @@ def can_rematch(r):
         return all(any(j not in r['used'][i] for j in (2*k,2*k+1)) for i in range(8) for k in mixed_categories(r['count'],i))
     return all(len(BANK[i][1])-len(r['used'][i])>=r['count'] for i in range(8))
 def question(r):
+    if is_eye(r):return eye_question(r)
     i,j=r['questions'][r['index']]
     return MIXED_BANK[i][j] if selected(r)=='mixed' else BANK[i][1][j]
 def category(r):
+    if is_eye(r):return 'שאלת עין'
     i,j=r['questions'][r['index']]
     return CATEGORIES[min(j//2,3)] if selected(r)=='mixed' else BANK[i][0]
 def advance(r):
@@ -108,6 +181,7 @@ def state(r,t):
         s['availableCounts']=[n for n in (2,3,4,5) if can_rematch(dict(r,count=n))]
     if idx>=0:
         q,a,u,e=question(r);s.update(question=q,unit=u,category=category(r),myAnswer=r['answers'].get(p['id']) if p else None,myDraft=r.get('drafts',{}).get(p['id']) if p and phase=='question' else None,myRevision=r.get('revisions',{}).get(p['id'],0) if p else 0)
+        if is_eye(r):s['visual']=eye_svg(r)
         if phase in ('reveal','round','finished'):s.update(answer=a,explanation=e,result=r['result'])
     return s
 class Handler(BaseHTTPRequestHandler):
@@ -251,7 +325,15 @@ def startup_selftest():
             s=action('reveal',index=1)
             assert next(x for x in s['result'] if x['id']==pid)['points']==0
             while s['phase']!='finished':
-                if s['phase']=='question':s=action('reveal',index=s['index'])
+                if s['phase']=='question':
+                    if s['index']==s['total']-1:
+                        assert s['category']=='שאלת עין' and '<svg' in s['visual'] and 'answer' not in s
+                        with LOCK:
+                            room=load(code);eye_answer=question(room)[1];first_eye=room['eye']
+                        action('draft',t=j,index=s['index'],game=game,lo=eye_answer,hi=eye_answer,rev=1)
+                        s=action('reveal',index=s['index'])
+                        assert s['answer']==eye_answer and next(x for x in s['result'] if x['id']==pid)['points']==5
+                    else:s=action('reveal',index=s['index'])
                 else:s=action('next',index=s['index'],phase=s['phase'])
             assert 3 in s['availableCounts']
             action('reconfigure',t=j,expected=400,count=3,seconds=45)
@@ -262,9 +344,11 @@ def startup_selftest():
             with LOCK:
                 room=load(code);assert old.isdisjoint(set(map(tuple,room['questions'])))
                 assert player(room,j)['id']==pid
+                assert room['eye']!=first_eye and room['eye'][0]!=first_eye[0]
+                assert len(room['questions'])==len(room['used'])*3
             s=action('next',index=-1,phase='lobby')
             action('draft',t=j,expected=400,index=0,game=game,lo=1,hi=1,rev=999)
-            print('SELFTEST OK: draft expiry scoring, revision ordering, locked edit, same-room reconfigure, new questions, stale game rejection',flush=True)
+            print('SELFTEST OK: draft expiry scoring, revision ordering, locked edit, same-room reconfigure, new questions, stale game rejection, final eye question and unique rematch',flush=True)
         finally:
             srv.shutdown();srv.server_close();thread.join(timeout=2);DB=original
 if __name__=='__main__':
