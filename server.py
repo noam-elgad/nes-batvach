@@ -29,6 +29,7 @@ def selected(r):
 def mixed_categories(count,level):
     # In shorter games rotate the omitted categories; in 3-question games
     # always retain calculation, history and lateral thinking.
+    if count==1:return (level%4,)
     if count==2:return ((0,1),(2,3),(0,2),(1,3))[level%4]
     if count==3:return (0,1,2)
     if count==4:return (0,1,2,3)
@@ -188,7 +189,7 @@ def state(r,t):
     s=dict(game=r.get('game','legacy'),code=r['code'],title=r['title'],phase=phase,index=idx,total=len(r['questions']),count=r['count'],seconds=r['seconds'],round=idx//r['count']+1 if idx>=0 else 0,players=len(r['players']),submitted=len(r['answers']),remaining=max(0,math.ceil(r['deadline']-time.time())),host=host,me=p['id'] if p else None,board=rank(r),rematch=can_rematch(r),auto=r.get('auto',False),grace=max(0,math.ceil(min(r.get('all_answered_at') or r['deadline'],r['deadline'])-time.time())) if phase=='question' and r.get('all_answered_at') else 0,advanceIn=max(0,math.ceil(r.get('advance_at',0)-time.time())) if phase=='reveal' else 0)
     if phase=='finished':s['hall']=hall(r)
     if phase=='finished' and host:
-        s['availableCounts']=[n for n in (2,3,4,5) if can_rematch(dict(r,count=n))]
+        s['availableCounts']=[n for n in (1,2,3,4,5) if can_rematch(dict(r,count=n))]
     if idx>=0:
         q,a,u,e=question(r);s.update(question=q,unit=u,category=category(r),myAnswer=r['answers'].get(p['id']) if p else None,myDraft=r.get('drafts',{}).get(p['id']) if p and phase=='question' else None,myRevision=r.get('revisions',{}).get(p['id'],0) if p else 0)
         if is_eye(r):s['visual']=eye_svg(r)
@@ -216,8 +217,8 @@ class Handler(BaseHTTPRequestHandler):
             d=json.loads(self.rfile.read(n));act=urlparse(self.path).path.removeprefix('/api/');t=d.get('token','')
             with LOCK:
                 if act=='create':
-                    count=int(d.get('count',4));seconds=int(d.get('seconds',30))
-                    if count not in (2,3,4,5) or seconds not in (20,30,45,60):raise ValueError('הגדרה לא תקינה')
+                    count=int(d.get('count',1));seconds=int(d.get('seconds',30))
+                    if count not in (1,2,3,4,5) or seconds not in (20,30,45,60):raise ValueError('הגדרה לא תקינה')
                     while True:
                         code=str(secrets.randbelow(900000)+100000)
                         try:load(code)
@@ -274,7 +275,7 @@ class Handler(BaseHTTPRequestHandler):
                         if r['phase']!='finished':raise ValueError('המשחק עדיין פעיל')
                         if act=='reconfigure':
                             count=int(d.get('count',r['count']));seconds=int(d.get('seconds',r['seconds']))
-                            if count not in (2,3,4,5) or seconds not in (20,30,45,60):raise ValueError('הגדרה לא תקינה')
+                            if count not in (1,2,3,4,5) or seconds not in (20,30,45,60):raise ValueError('הגדרה לא תקינה')
                             r.update(count=count,seconds=seconds,auto=bool(d.get('auto',r.get('auto',False))),title=str(d.get('title',r['title'])).strip()[:60] or r['title'])
                         reset=not can_rematch(r)
                         if reset and (act!='reconfigure' or not d.get('allowRepeat',False)):raise ValueError('אין מספיק שאלות חדשות. בחרו מספר שאלות אחר או אשרו שימוש חוזר בשאלות.')
@@ -304,6 +305,32 @@ def startup_selftest():
             assert status==expected,(act,status,expected,out)
             return out
         try:
+            for count in range(1,6):
+                args=dict(name='Count QA',seconds=30,auto=False)
+                if count!=1:args['count']=count
+                created=post('create',args)
+                with LOCK:
+                    room=load(created['code'])
+                    assert room['count']==count and len(room['questions'])==7*count
+                    assert all(len([q for q in room['questions'] if q[0]==level])==count for level in range(7))
+                    room['index']=len(room['questions'])-1
+                    assert is_eye(room) and category(room)=='שאלת עין'
+                    if count==1:
+                        cats=[]
+                        for idx in range(len(room['questions'])-1):
+                            room['index']=idx;cats.append(category(room))
+                        assert set(cats)==set(CATEGORIES) and all(a!=b for a,b in zip(cats,cats[1:]))
+                if count==1:
+                    t=created['token'];roomcode=created['code']
+                    def step(act,**kw):return post(act,dict(code=roomcode,token=t,**kw))
+                    state1=step('next',index=-1,phase='lobby')
+                    while state1['phase']!='finished':
+                        if state1['phase']=='question':state1=step('reveal',index=state1['index'])
+                        else:state1=step('next',index=state1['index'],phase=state1['phase'])
+                    assert 1 in state1['availableCounts']
+                    state1=step('reconfigure',count=1,seconds=45)
+                    assert state1['count']==1 and state1['seconds']==45 and state1['total']==7 and state1['code']==roomcode
+            print('SELFTEST OK: default one question, all 1-5 options, category rotation and one-question rematch',flush=True)
             h=post('create',dict(name='Host QA',title='QA',count=2,seconds=30,auto=False))
             code=h['code'];host=h['token']
             j=post('join',dict(code=code,name='Player QA'))['token']
