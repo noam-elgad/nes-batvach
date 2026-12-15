@@ -123,7 +123,7 @@ def prepare(r,reset=False):
         r['used'][i]+=chosen
         for j in chosen:r['questions'].append([i,j])
     r['eye']=new_eye(r)
-    r.update(game=secrets.token_hex(8),index=-1,phase='lobby',answers={},drafts={},revisions={},result=[],deadline=0,baseline={},all_answered_at=0,advance_at=0)
+    r.update(score_mode='precision',game=secrets.token_hex(8),index=-1,phase='lobby',answers={},drafts={},revisions={},result=[],deadline=0,baseline={},all_answered_at=0,advance_at=0)
     for p in r['players']:p.update(score=0,exact=0,hits=0,category_scores={})
 def can_rematch(r):
     if selected(r)=='mixed':
@@ -138,10 +138,12 @@ def category(r):
     i,j=r['questions'][r['index']]
     return CATEGORIES[min(j//2,3)] if selected(r)=='mixed' else BANK[i][0]
 def advance(r):
-    if r['phase']=='reveal' and (r['index']+1)%r['count']==0:
-        r.update(phase='finished' if r['index']+1==len(r['questions']) else 'round',advance_at=0)
+    if r['phase']=='reveal' and r['index']+1==len(r['questions']):
+        r.update(phase='finished',advance_at=0)
+    elif r['phase']=='reveal' and r['count']>1 and (r['index']+1)%r['count']==0:
+        r.update(phase='round',advance_at=0)
     elif r['phase'] in ('lobby','reveal','round'):
-        if r['phase'] in ('lobby','round'):r['baseline']={x['id']:x['rank'] for x in rank(r)}
+        if r['phase'] in ('lobby','round') or (r['phase']=='reveal' and r['count']==1):r['baseline']={x['id']:x['rank'] for x in rank(r)}
         r['index']+=1
         r.update(phase='question',answers={},drafts={},revisions={},result=[],deadline=time.time()+r['seconds'],all_answered_at=0,advance_at=0)
     else:raise ValueError('לא ניתן להתקדם עכשיו')
@@ -160,6 +162,17 @@ def sync(r):
             reveal(r);save(r)
     elif r['phase']=='reveal' and r.get('advance_at',0) and now>=r['advance_at']:
         advance(r);save(r)
+def sensitivity(answer,unit):
+    # A year number is a calendar coordinate, not a physical magnitude.
+    if unit in ('לפנה״ס','שנה לספירה'):return 20.0
+    if unit=='°C':return max(5.0,abs(answer)*0.2)
+    return abs(answer)*0.2 if answer else 1.0
+def precision_points(lo,hi,answer,scale):
+    if not lo<=answer<=hi:return 0
+    width=hi-lo
+    if width==0:return 50
+    # Half-up rounding, 50 reserved for exact answers.
+    return min(49,max(0,math.floor(50/(1+width/scale)+0.5)))
 def reveal(r):
     if r['phase']!='question':return
     q,a,u,e=question(r); rows=[]
@@ -170,7 +183,9 @@ def reveal(r):
         if ans:
             lo,hi=ans;hit=lo<=a<=hi
             if hit:
-                width=hi-lo;points=5 if width==0 else max(1,3-widths.index(width));p['hits']+=1;p['exact']+=int(width==0)
+                width=hi-lo
+                points=precision_points(lo,hi,a,sensitivity(a,u)) if r.get('score_mode')=='precision' else (5 if width==0 else max(1,3-widths.index(width)))
+                p['hits']+=1;p['exact']+=int(width==0)
             rows.append(dict(id=p['id'],name=p['name'],lo=lo,hi=hi,hit=hit,points=points))
         p['score']+=points
         cat=category(r); scores=p.setdefault('category_scores',{});scores[cat]=scores.get(cat,0)+points
@@ -186,14 +201,16 @@ def hall(r):
 def state(r,t):
     sync(r)
     p=player(r,t); host=t==r['host']; idx=r['index'];phase=r['phase']
-    s=dict(game=r.get('game','legacy'),code=r['code'],title=r['title'],phase=phase,index=idx,total=len(r['questions']),count=r['count'],seconds=r['seconds'],round=idx//r['count']+1 if idx>=0 else 0,players=len(r['players']),submitted=len(r['answers']),remaining=max(0,math.ceil(r['deadline']-time.time())),host=host,me=p['id'] if p else None,board=rank(r),rematch=can_rematch(r),auto=r.get('auto',False),grace=max(0,math.ceil(min(r.get('all_answered_at') or r['deadline'],r['deadline'])-time.time())) if phase=='question' and r.get('all_answered_at') else 0,advanceIn=max(0,math.ceil(r.get('advance_at',0)-time.time())) if phase=='reveal' else 0)
+    s=dict(scoreMode=r.get('score_mode','legacy'),game=r.get('game','legacy'),code=r['code'],title=r['title'],phase=phase,index=idx,total=len(r['questions']),count=r['count'],seconds=r['seconds'],round=idx//r['count']+1 if idx>=0 else 0,players=len(r['players']),submitted=len(r['answers']),remaining=max(0,math.ceil(r['deadline']-time.time())),host=host,me=p['id'] if p else None,board=rank(r),rematch=can_rematch(r),auto=r.get('auto',False),grace=max(0,math.ceil(min(r.get('all_answered_at') or r['deadline'],r['deadline'])-time.time())) if phase=='question' and r.get('all_answered_at') else 0,advanceIn=max(0,math.ceil(r.get('advance_at',0)-time.time())) if phase=='reveal' else 0)
     if phase=='finished':s['hall']=hall(r)
     if phase=='finished' and host:
         s['availableCounts']=[n for n in (1,2,3,4,5) if can_rematch(dict(r,count=n))]
     if idx>=0:
         q,a,u,e=question(r);s.update(question=q,unit=u,category=category(r),myAnswer=r['answers'].get(p['id']) if p else None,myDraft=r.get('drafts',{}).get(p['id']) if p and phase=='question' else None,myRevision=r.get('revisions',{}).get(p['id'],0) if p else 0)
         if is_eye(r):s['visual']=eye_svg(r)
-        if phase in ('reveal','round','finished'):s.update(answer=a,explanation=e,result=r['result'])
+        if phase in ('reveal','round','finished'):
+            s.update(answer=a,explanation=e,result=r['result'])
+            if r.get('score_mode')=='precision':s['scoreScale']=sensitivity(a,u)
     return s
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*a):pass
@@ -311,7 +328,7 @@ def startup_selftest():
                     assert 'no-store' in response.headers.get('Cache-Control','')
                     assert '<option value="1" selected>1 · 7 שאלות</option>' in html
                     assert 'value="4" selected' not in html
-                    assert 'v2.1' in html
+                    assert 'v2.2' in html
             print('SELFTEST OK: actual served HTML, default selection, new entry path, no-cache headers',flush=True)
             for count in range(1,6):
                 args=dict(name='Count QA',seconds=30,auto=False)
@@ -333,12 +350,31 @@ def startup_selftest():
                     def step(act,**kw):return post(act,dict(code=roomcode,token=t,**kw))
                     state1=step('next',index=-1,phase='lobby')
                     while state1['phase']!='finished':
+                        assert state1['phase']!='round', 'single-question games must skip round summary'
                         if state1['phase']=='question':state1=step('reveal',index=state1['index'])
                         else:state1=step('next',index=state1['index'],phase=state1['phase'])
                     assert 1 in state1['availableCounts']
                     state1=step('reconfigure',count=1,seconds=45)
                     assert state1['count']==1 and state1['seconds']==45 and state1['total']==7 and state1['code']==roomcode
-            print('SELFTEST OK: default one question, all 1-5 options, category rotation and one-question rematch',flush=True)
+            print('SELFTEST OK: default one question, all 1-5 options, category rotation, no redundant round summary and one-question rematch',flush=True)
+            for lo,hi,expected in [(100,100,50),(99,101,45),(95,105,33),(90,110,25),(80,120,17),(50,150,8),(0,1000,1),(101,105,0),(99.999,100.001,49),(0,1000000,0)]:
+                assert precision_points(lo,hi,100,20)==expected
+            assert sensitivity(1948,'שנה לספירה')==20
+            assert sensitivity(164,'לפנה״ס')==20
+            assert sensitivity(0,'°C')==5
+            assert precision_points(0,0,0,5)==50
+            assert precision_points(0,5,0,5)==25
+            with LOCK:
+                fixture=load(created['code'])
+                fixture.update(index=0,phase='question',players=[],answers={},drafts={},auto=False)
+                answer=question(fixture)[1];unit=question(fixture)[2];scale=sensitivity(answer,unit)
+                for i,w in enumerate([0,scale,scale,2*scale]):
+                    pid=str(i)
+                    fixture['players'].append(dict(id=pid,name=pid,score=0,exact=0,hits=0))
+                    fixture['answers'][pid]=[answer,answer+w]
+                reveal(fixture)
+                assert [p['score'] for p in fixture['players']]==[50,25,25,17]
+            print('SELFTEST OK: precision scoring formula, independent equal scores, calendar and zero scales',flush=True)
             h=post('create',dict(name='Host QA',title='QA',count=2,seconds=30,auto=False))
             code=h['code'];host=h['token']
             j=post('join',dict(code=code,name='Player QA'))['token']
@@ -359,7 +395,7 @@ def startup_selftest():
                 room['deadline']=time.time()-1;save(room)
                 s=state(room,host)
                 assert s['phase']=='reveal' and len(s['result'])==2
-                assert all(x['points']==5 for x in s['result'])
+                assert all(x['points']==50 for x in s['result'])
             action('draft',t=j,expected=400,index=0,game=game,lo=a,hi=a,rev=4)
             s=action('next',index=0,phase='reveal')
             with LOCK:
@@ -377,7 +413,7 @@ def startup_selftest():
                             room=load(code);eye_answer=question(room)[1];first_eye=room['eye']
                         action('draft',t=j,index=s['index'],game=game,lo=eye_answer,hi=eye_answer,rev=1)
                         s=action('reveal',index=s['index'])
-                        assert s['answer']==eye_answer and next(x for x in s['result'] if x['id']==pid)['points']==5
+                        assert s['answer']==eye_answer and next(x for x in s['result'] if x['id']==pid)['points']==50
                     else:s=action('reveal',index=s['index'])
                 else:s=action('next',index=s['index'],phase=s['phase'])
             assert 3 in s['availableCounts']
